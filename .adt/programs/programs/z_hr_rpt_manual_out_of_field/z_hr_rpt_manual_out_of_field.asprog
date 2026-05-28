@@ -1,0 +1,836 @@
+*=====================================================================*
+* BY       : Jonathan Rowland               | DATE     : 10.07.2013   *
+* PROGRAM  : Z_HR_RPT_MANUAL_OUT_OF_FIELD   | DEVK     : 915980       *
+*                                             CR       : 200794       *
+*=====================================================================*
+* DESC: This program is used to manual send out Out of Field Letters
+* by email or to just display what one looks like. Can only send out
+* for one person (and one subject code) at a time.
+*=====================================================================*
+* History:
+* CTS#       Date       Name         Description
+* __________ __________ ____________ __________________________________
+* DEVK916129 11/01/2013 JRowland     1) Added a clear program finished
+*                                       indication
+*                                    2) Added name of 'Out Of Field'
+*                                       person to email
+*                                    3) Automatic email message text
+*                                    4) Errors out if that person doesnt
+*                                       have the entered 'Out Of Field'
+*                                       code
+* DEVK916198 12/10/2013 JRowland     1) Change the date the program
+*                                       looks at from the anniv. date
+*                                       to the changed on date.
+* DEVK916270 01/16/2014 JRowland     1) Added a check to make sure bosses
+*                                       werks matches the employee, if
+*                                       not then find principal at
+*                                       employee werks.
+* DEVK919289 08/17/2016 MFleming CR#203632
+* 1). Change email verbage as per Karen Pfister's email.
+* 2). Choose between using 'ZFRM_HR_OUT_OF_FIELD_EARN' and 'ZFRM_HR_OUT_OF_FIELD_PASS'
+*     based on requirements text. (Pass requirement will always start with 'Pass'.
+* 3). Only use ZHR_HAT to find supervisor.
+* 4). Send email to supervisor and employee.
+* DEVK919638 12/12/2016 MFleming CR#203632
+* 1). Change email verbage to be generic (Didn't transport from previous DEVK)
+* 2). Fix grammar issue on adobe form.
+*=====================================================================*
+
+REPORT  z_hr_rpt_manual_out_of_field NO STANDARD PAGE HEADING.
+
+TABLES: pernr, p9002.
+
+DATA: it_oof TYPE zsd_t_oof_letter,
+      wa_oof   TYPE zsd_s_out_of_field.
+
+DATA: it_9002 TYPE STANDARD TABLE OF pa9002,
+      wa_9002   TYPE pa9002.
+
+TYPES: BEGIN OF pdf_string,
+     pdf_subject  TYPE so_obj_des,
+     lp_pdf_size  TYPE so_obj_len,
+     pdf_content  TYPE solix_tab,
+     record_flg   TYPE i,
+       END OF pdf_string.
+
+DATA: it_pdf_string TYPE STANDARD TABLE OF pdf_string.
+DATA: wa_pdf_string TYPE pdf_string.
+
+TYPES: BEGIN OF ty_error,
+     pernr  TYPE pa0000-pernr,
+     error_text  TYPE string,
+       END OF ty_error.
+
+DATA: it_error TYPE STANDARD TABLE OF ty_error.
+DATA: wa_error TYPE ty_error.
+
+DATA: fm_name TYPE char30,
+      fp_docparams TYPE sfpdocparams,
+      fp_outputparams TYPE sfpoutputparams,
+      fp_formoutput     TYPE fpformoutput,
+      error_string TYPE string.
+
+DATA: lo_dar TYPE pa9002-dar01, "Info 9002 Subject
+      lo_daa TYPE pa9002-daa01, "Info 9002 Anniv Date
+      lo_flg TYPE pa9002-flg01, "Info 9002 Status
+      lo_dat TYPE pa9002-dat01. "Info 9002 Board Date
+
+DATA: lo_bosspernr TYPE zhr_hat-bosspernr,
+      lo_boss_usrid_long TYPE pa0105-usrid_long.
+
+DATA: norm_start_date TYPE sy-datum,
+      late_start_date TYPE sy-datum,
+      late_end_date TYPE sy-datum.
+
+* Class Definitions
+DATA: send_request       TYPE REF TO cl_bcs.
+DATA: document           TYPE REF TO cl_document_bcs.
+DATA: sender             TYPE REF TO cl_sapuser_bcs.
+DATA: recipient          TYPE REF TO if_recipient_bcs.
+DATA: bcs_exception      TYPE REF TO cx_bcs.
+DATA: lt_message_body TYPE bcsy_text,
+      gv_subject      TYPE so_obj_des VALUE 'Out Of Field Agreement to Earn Letter',
+      gv_supervisor_address      TYPE adr6-smtp_addr, "DEVK919289 MF
+      gv_employee_address TYPE adr6-smtp_addr. ", "DEVK919289 MF
+*      lp_pdf_size        TYPE so_obj_len,
+*      pdf_content        TYPE solix_tab.
+
+DATA: message_body_1 TYPE string VALUE 'Attached is an Out of Field Agreement to Earn Letter(s) for: ',
+      "'Please discuss with your teacher to review the letter then both sign it and return it to the District Certification Office Attn: Liz Hargis.',
+      message_body_2 TYPE string VALUE 'Please discuss and review the attached letter. Return the signed letter to the District Certification Office, Route E.', "DEVK919638
+      message_body_3 TYPE string VALUE '',
+      message_body_4 TYPE string VALUE 'Please do not reply to this email, as it is not monitored.',
+      message_body_newline TYPE string VALUE '<br /><br />'.
+
+DATA: lo_nachn TYPE pa0002-nachn,
+      lo_vorna TYPE pa0002-vorna.
+
+DATA: lo_date_diff TYPE i,
+      lo_div_date TYPE i,
+      lo_mod_date TYPE i,
+      lo_temp TYPE i.
+
+DATA lo_lines TYPE i.
+
+DATA in_error_flg TYPE c.
+
+DATA: lo_werks TYPE pa0001-werks,
+      lo_fictr TYPE fmfctr-fictr,
+      lo_zzplans TYPE fmfctr-zzplans,
+      lo_boss_sobid TYPE hrp1001-sobid..
+
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE  text-001.
+SELECT-OPTIONS: pa_code FOR p9002-dar01 NO INTERVALS OBLIGATORY.
+PARAMETERS: p_chkbox AS CHECKBOX.  "Second Request
+SELECTION-SCREEN END OF BLOCK b1.
+
+SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE  text-002.
+PARAMETERS: rb_norm RADIOBUTTON GROUP rad1 DEFAULT 'X',
+            rb_test   RADIOBUTTON GROUP rad1.
+SELECTION-SCREEN END OF BLOCK b2.
+
+INITIALIZATION.
+
+*  APPEND message_body_1 TO lt_message_body.
+*  APPEND message_body_newline TO lt_message_body.
+*  APPEND message_body_2 TO lt_message_body.
+*  APPEND message_body_newline TO lt_message_body.
+*  APPEND message_body_4 TO lt_message_body.
+
+AT SELECTION-SCREEN.
+
+  IF pnppernr-low IS INITIAL.
+    MESSAGE e208(00) WITH 'Please enter a Pernr'.
+  ENDIF.
+
+  DESCRIBE TABLE pnppernr[] LINES lo_lines.
+
+  IF pnppernr-high IS NOT INITIAL OR lo_lines > 1.
+    MESSAGE e208(00) WITH 'Please enter only ONE Pernr'.
+  ENDIF.
+
+START-OF-SELECTION.
+  CALL FUNCTION 'Z_CA_LASTRUN'.
+
+GET pernr.
+
+
+* Quick Fix Replace this statement by a SELECT statement with ORDER BY
+* 05.09.2025 11:58:39 SAP_RSZIJJ
+* Transport SS4K901055 Custom Code Remediation
+* Replaced Code:
+*  SELECT SINGLE * INTO wa_9002 FROM pa9002
+*    WHERE pernr = pernr-pernr AND begda <= sy-datum AND endda >= sy-datum.
+
+SELECT * INTO WA_9002 FROM PA9002 UP TO 1 ROWS
+ WHERE PERNR = PERNR-PERNR AND BEGDA <= SY-DATUM AND ENDDA >= SY-DATUM
+ ORDER BY PRIMARY KEY .
+ ENDSELECT.
+* End of Quick Fix
+
+  IF sy-subrc = 0.
+
+    IF wa_9002-dan01 = 'T' OR wa_9002-dan01 = 'O'.
+
+      LOOP AT pa_code.
+        IF wa_9002-dar01 = pa_code-low OR wa_9002-dar02 = pa_code-low OR wa_9002-dar03 = pa_code-low
+          OR wa_9002-dar04 = pa_code-low OR wa_9002-dar05 = pa_code-low OR wa_9002-dar06 = pa_code-low.
+        ELSE.
+          wa_error-pernr = pernr-pernr.                     "DEVK916129
+          CONCATENATE 'This person does not have subject code ' pa_code-low INTO wa_error-error_text SEPARATED BY ' '.
+          APPEND wa_error TO it_error.
+        ENDIF.
+      ENDLOOP.
+
+
+* Quick Fix Replace this statement by a SELECT statement with ORDER BY
+* 05.09.2025 11:58:39 SAP_RSZIJJ
+* Transport SS4K901055 Custom Code Remediation
+* Replaced Code:
+*      SELECT SINGLE nachn vorna
+*        INTO (lo_nachn, lo_vorna)
+*        FROM pa0002
+*        WHERE pernr = pernr-pernr
+*          AND begda <= sy-datum
+*          AND endda >= sy-datum.
+
+SELECT NACHN VORNA
+ INTO ( LO_NACHN , LO_VORNA ) FROM PA0002 UP TO 1 ROWS WHERE PERNR = PERNR-PERNR AND BEGDA <= SY-DATUM AND ENDDA >= SY-DATUM
+ ORDER BY PRIMARY KEY .
+ ENDSELECT.
+* End of Quick Fix
+
+
+      CONCATENATE lo_vorna lo_nachn INTO wa_oof-name_pernr SEPARATED BY ' '.
+      CONCATENATE wa_oof-name_pernr pernr-pernr INTO wa_oof-name_pernr SEPARATED BY ', '.
+
+      wa_oof-letter_date = sy-datum.
+
+      SELECT SINGLE name1
+        INTO wa_oof-school
+        FROM t500p
+        WHERE persa = pernr-werks.
+
+      wa_oof-return_date = sy-datum + 14.
+
+      IF wa_9002-dar01 IN pa_code.
+        PERFORM check_process_data USING wa_9002-dar01 wa_9002-daa01 wa_9002-flg01 wa_9002-dat01 1.
+      ENDIF.
+      IF wa_9002-dar02 IN pa_code.
+        PERFORM check_process_data USING wa_9002-dar02 wa_9002-daa02 wa_9002-flg02 wa_9002-dat02 2.
+      ENDIF.
+      IF wa_9002-dar03 IN pa_code.
+        PERFORM check_process_data USING wa_9002-dar03 wa_9002-daa03 wa_9002-flg03 wa_9002-dat03 3.
+      ENDIF.
+      IF wa_9002-dar04 IN pa_code.
+        PERFORM check_process_data USING wa_9002-dar04 wa_9002-daa04 wa_9002-flg04 wa_9002-dat04 4.
+      ENDIF.
+      IF wa_9002-dar05 IN pa_code.
+        PERFORM check_process_data USING wa_9002-dar05 wa_9002-daa05 wa_9002-flg05 wa_9002-dat05 5.
+      ENDIF.
+      IF wa_9002-dar06 IN pa_code.
+        PERFORM check_process_data USING wa_9002-dar06 wa_9002-daa06 wa_9002-flg06 wa_9002-dat06 6.
+      ENDIF.
+
+
+      IF it_pdf_string IS NOT INITIAL AND rb_test <> 'X'. "If any of the pdfs are not initial
+        PERFORM get_hat_email.
+        PERFORM getEmployeeEmail. "DEVK919289 MF
+
+        PERFORM error_check.
+        IF in_error_flg <> 'X'.
+
+          CLEAR lt_message_body.
+
+          APPEND message_body_1 TO lt_message_body.
+          APPEND wa_oof-name_pernr TO lt_message_body.      "DEVK916129
+          APPEND message_body_newline TO lt_message_body.
+          APPEND message_body_2 TO lt_message_body.
+          APPEND message_body_newline TO lt_message_body.
+          APPEND message_body_4 TO lt_message_body.         "DEVK916129
+
+          PERFORM send_email.
+
+          PERFORM update_ltr_flg.
+        ENDIF.
+      ENDIF.
+      CLEAR in_error_flg.
+    ENDIF.
+  ENDIF.
+
+  CLEAR: lo_vorna, lo_nachn, it_oof, wa_oof, it_pdf_string, wa_9002.
+
+END-OF-SELECTION.
+
+  IF it_error IS NOT INITIAL.
+    PERFORM error_report.
+  ELSE.
+    WRITE: / 'Sent for: ', pnppernr-low.                    "DEVK916129
+  ENDIF.
+
+*&---------------------------------------------------------------------*
+*&      Form  SET_OUTPUT_PARMS
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*  -->  p1        text
+*  <--  p2        text
+*----------------------------------------------------------------------*
+FORM set_output_parms .
+
+
+  IF rb_norm = 'X'.
+    fp_outputparams-dest = 'PRINTER'. "printer. "l_printer.
+    fp_outputparams-nodialog = 'X'. "abap_true.
+*  fp_outputparams-preview = abap_true.
+    fp_outputparams-getpdf = 'X'. "abap_true.
+
+*    fp_docparams-langu = 'E'.
+*    fp_docparams-country = 'US'.
+    fp_outputparams-dest = 'PDFD'.
+
+  ELSEIF rb_test = 'X'.
+    fp_outputparams-device                = 'PRINTER'.    "char8
+    fp_outputparams-nodialog              = 'X'.    "char1
+    fp_outputparams-preview               = 'X'.    "char1
+*  fp_outputparams-getpdf                = 'X'.    "char1   "JAR 04.15.2013
+* fp_outputparams-getpdl                =     "char1
+* fp_outputparams-getxml                = 'X'.    "char1
+    fp_outputparams-connection            = 'ADS'.    "char32
+    fp_outputparams-adstrlevel            = 00.   "n2
+* fp_outputparams-job_profile           =     "CString{0}
+    fp_outputparams-bumode                = '-'.    "char1
+* fp_outputparams-assemble              =     "char1
+* fp_outputparams-pdfversion            = '1.7'.    "CString{0}
+* fp_outputparams-pdftagged             =     "char1
+* fp_outputparams-pdfchangesrestricted  =     "char1
+*******************************************************
+* This value is the short name for the printer.       *
+*******************************************************
+    fp_outputparams-dest      = 'PDFD'.  "'PR58'. "printer.   "char4
+* fp_outputparams-reqnew    =  'X'.    "char1
+* fp_outputparams-reqimm    =     "char1
+* fp_outputparams-reqdel    =     "char1
+* fp_outputparams-reqfinal  =     "char1
+    fp_outputparams-spoolid   = 0.    "i4
+    fp_outputparams-senddate  = 00000000.   "d8
+    fp_outputparams-sendtime  = 000000.   "t6
+* fp_outputparams-schedule  =     "char3
+*******************************************************
+* This value is in the Number of Copies section, with *
+* field, number of copies                             *
+*******************************************************
+    fp_outputparams-copies = 001.      "n3
+*******************************************************
+* The next three items come from the Spool Request    *
+* section of the print dialog.  They are 3 fields in  *
+* this section, side by side, with these values.      *
+******************************************************
+* fp_outputparams-dataset  = 'PBFORM'. "char6
+* fp_outputparams-suffix1  = 'LOCL'.   "char4
+    fp_outputparams-suffix2  = sy-uname.  "char12 "USER
+********************************************************
+* fp_outputparams-covtitle  =     "char68
+* fp_outputparams-cover     =     "char1
+* fp_outputparams-receiver  =     "char12
+* fp_outputparams-division  =     "char12
+*******************************************************
+* This value is in the Spool Retention Per. field of  *
+* the Spool Control section of the print dialog.  A   *
+* value of 8 means it is stored for 8 days.           *
+*******************************************************
+    fp_outputparams-lifetime     = 1."8.    "n1
+* fp_outputparams-authority    =     "char12
+* fp_outputparams-rqposname    = 'HP LaserJet 4200/4300 PCL6'."char50
+* fp_outputparams-pdltype      = 'ps'.   "char30
+* fp_outputparams-xdcname      = 'ps_plain.xdc'.   "char51
+* fp_outputparams-nopdf        =     "char1
+* fp_outputparams-sponumiv     =     "char2
+    fp_outputparams-arcmode      = '1'."'2'. "'1'.    "char1  "JAR 04.15.2013
+* fp_outputparams-noarmch      =     "char1
+* fp_outputparams-title        =     "char50
+* fp_outputparams-nopreview    = 'X'.    "char1
+* fp_outputparams-noprint      =     "char1
+* fp_outputparams-noarchive    =     "char1
+* fp_outputparams-immexit      =     "char1
+* fp_outputparams-nopributt    =     "char1
+* fp_outputparams-xfp          =     "char1
+* fp_outputparams-xfptype      =     "char1
+* fp_outputparams-xfpoutdev    =     "char4
+  ENDIF.
+
+
+ENDFORM.                    " SET_OUTPUT_PARMS
+*&---------------------------------------------------------------------*
+*&      Form  GENERATE_FORM
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*      -->P_NUM_RECORD  text
+*----------------------------------------------------------------------*
+FORM generate_form  USING    p_num_record.
+
+*DEVK919289 MF [Start]
+  DATA: formtouse TYPE FPNAME.
+*If the first 4 characters of the requirement matches 'Pass' Use Pass SAE form, else use Earn credit.
+  IF wa_oof-requirements(4) = 'Pass'.
+    formtouse = 'ZFRM_HR_OUT_OF_FIELD_PASS'.
+  ELSE.
+    formtouse = 'ZFRM_HR_OUT_OF_FIELD_EARN'.
+  ENDIF.
+*DEVK919289 MF [END]
+
+  CALL FUNCTION 'FP_FUNCTION_MODULE_NAME'
+    EXPORTING
+      i_name                     = formtouse "'YFRM_OOF_JAR' "DEVK919289 MF
+   IMPORTING
+     e_funcname                 = fm_name
+*   E_INTERFACE_TYPE           =
+*   EV_FUNCNAME_INBOUND        =
+            .
+
+  CALL FUNCTION 'FP_JOB_OPEN'
+    CHANGING
+      ie_outputparams = fp_outputparams
+    EXCEPTIONS
+      cancel          = 1
+      usage_error     = 2
+      system_error    = 3
+      internal_error  = 4
+      OTHERS          = 5.
+  IF sy-subrc <> 0.
+    wa_error-pernr = pernr-pernr.
+    wa_error-error_text = 'Error generating the form'.
+    APPEND wa_error TO it_error.
+  ENDIF.
+
+  CALL FUNCTION fm_name
+    EXPORTING
+      /1bcdwb/docparams  = fp_docparams
+      s_oof_letter       = it_oof
+    IMPORTING
+      /1bcdwb/formoutput = fp_formoutput
+    EXCEPTIONS
+      usage_error        = 1
+      system_error       = 2
+      internal_error     = 3
+      OTHERS             = 4.
+  IF sy-subrc <> 0.
+    CALL FUNCTION 'FP_GET_LAST_ADS_ERRSTR'
+      IMPORTING
+        e_adserrstr = error_string.
+    IF NOT error_string IS INITIAL.
+      wa_error-error_text = error_string.
+    ELSE.
+      wa_error-error_text = 'Error generating the form'.
+    ENDIF.
+    wa_error-pernr = pernr-pernr.
+    APPEND wa_error TO it_error.
+  ENDIF.
+
+  CALL FUNCTION 'FP_JOB_CLOSE'
+* IMPORTING
+*   E_RESULT             =
+   EXCEPTIONS
+     usage_error          = 1
+     system_error         = 2
+     internal_error       = 3
+     OTHERS               = 4.
+  IF sy-subrc <> 0.
+    wa_error-pernr = pernr-pernr.
+    wa_error-error_text = 'Error generating the form'.
+    APPEND wa_error TO it_error.
+  ENDIF.
+
+* Get PDF xstring and convert it to BCS format
+* and add it to an internal table to use to email as attachments
+  wa_pdf_string-lp_pdf_size = XSTRLEN( fp_formoutput-pdf ).
+  wa_pdf_string-pdf_content = cl_document_bcs=>xstring_to_solix( ip_xstring = fp_formoutput-pdf ).
+  wa_pdf_string-pdf_subject = wa_oof-s_code_description.
+  wa_pdf_string-record_flg = p_num_record.
+  APPEND wa_pdf_string TO it_pdf_string.
+
+
+* Clear out internal table and a few work area fields that might change per subject code
+  CLEAR: it_oof, wa_oof-board_date, wa_oof-anniversary_date, wa_oof-floating_text,
+         wa_oof-subject_code, wa_oof-requirements, fp_formoutput, wa_pdf_string,
+         wa_oof-s_code_description.
+
+ENDFORM.                    " GENERATE_FORM
+*&---------------------------------------------------------------------*
+*&      Form  SEND_EMAIL
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*  -->  p1        text
+*  <--  p2        text
+*----------------------------------------------------------------------*
+FORM send_email .
+
+  CLASS cl_cam_address_bcs DEFINITION LOAD.
+  TRY.
+*       Create persistent send request
+      send_request = cl_bcs=>create_persistent( ).
+
+      document = cl_document_bcs=>create_document(
+                          i_type    = 'HTM'  "'RAW'
+                          i_text    = lt_message_body
+                          i_subject = gv_subject ).
+
+      LOOP AT it_pdf_string INTO wa_pdf_string.
+
+        document->add_attachment(
+          i_attachment_type    = 'PDF'
+          i_attachment_subject = wa_pdf_string-pdf_subject
+          i_attachment_size    = wa_pdf_string-lp_pdf_size
+          i_att_content_hex    = wa_pdf_string-pdf_content ).
+
+      ENDLOOP.
+
+*       Add document object to send request
+      send_request->set_document( document ).
+
+*       Get sender object
+      sender = cl_sapuser_bcs=>create( 'PCS-BATCH' ).
+
+*       Add sender
+      CALL METHOD send_request->set_sender
+        EXPORTING
+          i_sender = sender.
+
+**======= Test Code
+*      IF sy-sysid <> 'PRD' OR gv_address IS INITIAL.
+*        gv_address = 'JONATHAN.ROWLAND@POLK-FL.NET'.
+*      ENDIF.
+**======= End of Test Code
+
+      recipient = cl_cam_address_bcs=>create_internet_address( gv_supervisor_address ).
+
+*       Add recipient with its respective attributes to send request
+      CALL METHOD send_request->add_recipient
+        EXPORTING
+          i_recipient = recipient
+      I_COPY = 'X'. "DEVK919289 MF
+*===DEVK919289 MF [START]
+    recipient = cl_cam_address_bcs=>create_internet_address( gv_employee_address ).
+
+*       Add recipient with its respective attributes to send request
+    CALL METHOD send_request->add_recipient
+    EXPORTING
+      i_recipient  = recipient.
+
+*===DEVK919289 MF [END]
+
+*       Send document
+      CALL METHOD send_request->send( ).
+
+      COMMIT WORK.
+
+    CATCH cx_bcs INTO bcs_exception.
+      RAISE EXCEPTION bcs_exception.
+
+  ENDTRY.
+
+ENDFORM.                    " SEND_EMAIL
+*&---------------------------------------------------------------------*
+*&      Form  GET_HAT_EMAIL
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*  -->  p1        text
+*  <--  p2        text
+*----------------------------------------------------------------------*
+FORM get_hat_email .
+
+  CLEAR: lo_bosspernr,
+         lo_boss_usrid_long,
+         gv_supervisor_address,
+         lo_werks,
+         lo_fictr,
+         lo_zzplans,
+         lo_boss_sobid.
+
+
+* Quick Fix Replace this statement by a SELECT statement with ORDER BY
+* 05.09.2025 11:58:39 SAP_RSZIJJ
+* Transport SS4K901055 Custom Code Remediation
+* Replaced Code:
+*  SELECT SINGLE bosspernr
+*    INTO lo_bosspernr
+*    FROM zhr_hat
+*    WHERE pernr = pernr-pernr.
+
+SELECT BOSSPERNR
+ INTO LO_BOSSPERNR FROM ZHR_HAT UP TO 1 ROWS WHERE PERNR = PERNR-PERNR
+ ORDER BY PRIMARY KEY .
+ ENDSELECT.
+* End of Quick Fix
+
+  IF sy-subrc <> 0.
+    wa_error-pernr = pernr-pernr.
+    wa_error-error_text = 'Failed to find appropriate Supervisor.'.
+    APPEND wa_error TO it_error.
+  ENDIF.
+*===DEVK919289 MF [START]
+*  SELECT SINGLE werks
+*    INTO lo_werks
+*    FROM pa0001
+*    WHERE pernr = lo_bosspernr
+*      AND begda <= sy-datum
+*      AND endda >= sy-datum.
+*
+*  IF lo_werks <> pernr-werks.
+*    CONCATENATE pernr-werks '000000' INTO lo_fictr.
+*
+*    SELECT SINGLE zzplans
+*      INTO lo_zzplans
+*      FROM fmfctr
+*      WHERE fictr = lo_fictr.
+*
+*    SELECT SINGLE sobid FROM hrp1001 INTO lo_boss_sobid
+*    WHERE otype = 'S'
+*    AND objid = lo_zzplans
+*    AND plvar = '01'
+*    AND rsign = 'A'
+*    AND relat = '008'
+*    AND begda <= sy-datum
+*    AND endda >= sy-datum.
+*
+*    lo_bosspernr = lo_boss_sobid.
+*  ENDIF.
+*===DEVK919289 MF [START]
+  SELECT SINGLE usrid_long
+    INTO gv_supervisor_address "lo_boss_usrid_long
+    FROM pa0105
+    WHERE pernr = lo_bosspernr
+      AND subty = '0010'
+      AND begda <= sy-datum
+      AND endda >= sy-datum.
+  IF sy-subrc <> 0.
+    wa_error-pernr = pernr-pernr.
+    CONCATENATE 'Failed to find valid Supervisor Email for SAPID:' lo_bosspernr INTO wa_error-error_text SEPARATED BY ' '.
+    APPEND wa_error TO it_error.
+  ENDIF.
+
+ENDFORM.                    " GET_HAT_EMAIL
+*===DEVK919289 MF [START]
+FORM getEmployeeEmail.
+  CLEAR: gv_employee_address.
+
+  SELECT SINGLE usrid_long
+  INTO gv_employee_address "lo_boss_usrid_long
+  FROM pa0105
+  WHERE pernr = pernr-pernr
+  AND subty = '0010'
+  AND begda <= sy-datum
+  AND endda >= sy-datum.
+  IF sy-subrc <> 0.
+    wa_error-pernr = pernr-pernr.
+    CONCATENATE 'Failed to find valid Employee Email for SAPID:' pernr-pernr INTO wa_error-error_text SEPARATED BY ' '.
+    APPEND wa_error TO it_error.
+  ENDIF.
+
+ENDFORM.                    "getEmployeeEmail
+*===DEVK919289 MF [END]
+*&---------------------------------------------------------------------*
+*&      Form  UPDATE_LTR_FLG
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*  -->  p1        text
+*  <--  p2        text
+*----------------------------------------------------------------------*
+FORM update_ltr_flg.
+
+  LOOP AT it_pdf_string INTO wa_pdf_string.
+
+    CASE wa_pdf_string-record_flg.
+      WHEN 1.
+        IF wa_9002-flg01 = ''.
+          wa_9002-flg01 = 'S'.
+        ELSEIF wa_9002-flg01 = 'S'.
+          wa_9002-flg01 = 'R'.
+*        ELSEIF wa_9002-flg01 = 'R'.
+*         Do nothing, we want it to stay 'R'
+        ENDIF.
+*        wa_9002-return1 = wa_oof-return_date.
+      WHEN 2.
+        IF wa_9002-flg02 = ''.
+          wa_9002-flg02 = 'S'.
+        ELSEIF wa_9002-flg02 = 'S'.
+          wa_9002-flg02 = 'R'.
+*        ELSEIF wa_9002-flg02 = 'R'.
+*         Do nothing, we want it to stay 'R'
+        ENDIF.
+      WHEN 3.
+        IF wa_9002-flg03 = ''.
+          wa_9002-flg03 = 'S'.
+        ELSEIF wa_9002-flg03 = 'S'.
+          wa_9002-flg03 = 'R'.
+*        ELSEIF wa_9002-flg03 = 'R'.
+*         Do nothing, we want it to stay 'R'
+        ENDIF.
+      WHEN 4.
+        IF wa_9002-flg04 = ''.
+          wa_9002-flg04 = 'S'.
+        ELSEIF wa_9002-flg04 = 'S'.
+          wa_9002-flg04 = 'R'.
+*        ELSEIF wa_9002-flg04 = 'R'.
+*         Do nothing, we want it to stay 'R'
+        ENDIF.
+      WHEN 5.
+        IF wa_9002-flg05 = ''.
+          wa_9002-flg05 = 'S'.
+        ELSEIF wa_9002-flg05 = 'S'.
+          wa_9002-flg05 = 'R'.
+*        ELSEIF wa_9002-flg05 = 'R'.
+*         Do nothing, we want it to stay 'R'
+        ENDIF.
+      WHEN 6.
+        IF wa_9002-flg06 = ''.
+          wa_9002-flg06 = 'S'.
+        ELSEIF wa_9002-flg06 = 'S'.
+          wa_9002-flg06 = 'R'.
+*        ELSEIF wa_9002-flg06 = 'R'.
+*         Do nothing, we want it to stay 'R'
+        ENDIF.
+    ENDCASE.
+
+  ENDLOOP.
+
+  UPDATE pa9002 FROM wa_9002.
+
+ENDFORM.                    " UPDATE_LTR_FLG
+*&---------------------------------------------------------------------*
+*&      Form  CHECK_PROCESS_DATA
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*      -->P_DAR  text
+*      -->P_DAA  text
+*      -->P_FLG  text
+*      -->P_DAT  text
+*      -->P_NUM      text
+*----------------------------------------------------------------------*
+FORM check_process_data  USING    p_dar
+                                  p_daa
+                                  p_flg
+                                  p_dat
+                                  value(p_num).
+
+  SELECT SINGLE zsubject zrequirements
+    INTO (wa_oof-subject_code, wa_oof-requirements)
+    FROM zhr_oof_wording
+    WHERE zsubject = p_dar.
+  IF sy-subrc = 0.
+
+
+* Quick Fix Replace this statement by a SELECT statement with ORDER BY
+* 05.09.2025 11:58:39 SAP_RSZIJJ
+* Transport SS4K901055 Custom Code Remediation
+* Replaced Code:
+*    SELECT SINGLE description
+*      FROM z901
+*      INTO wa_oof-s_code_description
+*      WHERE course = p_dar.
+
+SELECT DESCRIPTION
+ FROM Z901 INTO WA_OOF-S_CODE_DESCRIPTION UP TO 1 ROWS WHERE COURSE = P_DAR
+ ORDER BY PRIMARY KEY .
+ ENDSELECT.
+* End of Quick Fix
+
+
+    wa_oof-board_date = p_dat.
+    wa_oof-anniversary_date = p_daa.
+    wa_oof-floating_text = ''.
+
+    IF p_chkbox = 'X'.
+      wa_oof-floating_text = 'Second Request'.
+    ENDIF.
+
+    PERFORM check_data_not_initial.
+
+    APPEND wa_oof TO it_oof.
+
+    PERFORM set_output_parms.
+
+    PERFORM generate_form USING p_num.
+
+  ENDIF.
+
+  CLEAR: lo_date_diff, lo_div_date, lo_mod_date, lo_temp.
+
+ENDFORM.                    " CHECK_PROCESS_DATA
+*&---------------------------------------------------------------------*
+*&      Form  ERROR_CHECK
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*  -->  p1        text
+*  <--  p2        text
+*----------------------------------------------------------------------*
+FORM error_check .
+
+  IF it_error IS NOT INITIAL.
+    LOOP AT it_error INTO wa_error.
+      IF wa_error-pernr = pernr-pernr.
+        in_error_flg = 'X'.
+      ENDIF.
+    ENDLOOP.
+  ENDIF.
+
+ENDFORM.                    " ERROR_CHECK
+*&---------------------------------------------------------------------*
+*&      Form  ERROR_REPORT
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*  -->  p1        text
+*  <--  p2        text
+*----------------------------------------------------------------------*
+FORM error_report .
+
+  WRITE: /57  'MANUAL OUT OF FIELD ERRORS'. SKIP.
+
+  WRITE: / 'Program Name:', 15 sy-repid,
+         115 'Page:',  121 sy-pagno.
+
+  SKIP.
+  FORMAT COLOR COL_HEADING ON.
+  WRITE: /1 'SAPID',
+         12 'ERROR TEXT'.
+  FORMAT COLOR COL_HEADING OFF.
+  ULINE.
+
+
+  LOOP AT it_error INTO wa_error.
+    WRITE: /  wa_error-pernr,
+           12 wa_error-error_text.
+  ENDLOOP.
+
+ENDFORM.                    " ERROR_REPORT
+*&---------------------------------------------------------------------*
+*&      Form  CHECK_DATA_NOT_INITIAL
+*&---------------------------------------------------------------------*
+*       text
+*----------------------------------------------------------------------*
+*  -->  p1        text
+*  <--  p2        text
+*----------------------------------------------------------------------*
+FORM check_data_not_initial .
+
+  IF wa_oof-name_pernr IS INITIAL OR
+  wa_oof-letter_date IS INITIAL OR
+  wa_oof-school IS INITIAL OR
+  wa_oof-board_date IS INITIAL OR
+  wa_oof-anniversary_date IS INITIAL OR
+  wa_oof-return_date IS INITIAL OR
+  wa_oof-subject_code IS INITIAL OR
+  wa_oof-requirements IS INITIAL.
+    wa_error-pernr = pernr-pernr.
+    wa_error-error_text = 'One or more of this persons data (needed to create the letter) was not found'.
+    APPEND wa_error TO it_error.
+  ENDIF.
+
+ENDFORM.                    " CHECK_DATA_NOT_INITIAL
